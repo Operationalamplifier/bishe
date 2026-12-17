@@ -1,0 +1,246 @@
+\chapter{手机直连卫星终端定位方案设计}
+\label{chap:positioning-design}
+
+手机直连卫星通信通过调整终端的上行发送时刻，使信号在接收端满足定时要求。定时提前量包含传播路径的信息，可用于构造终端位置约束。卫星运动、TA量化和通信定时补偿共同影响观测中的几何信息，因此定位模型需要明确TA状态、补偿基准及对应的物理时刻。
+
+定位方案通过基站记录目标终端与已知位置参考终端的定时信息，结合卫星轨迹建立距离约束，再利用多时刻或顺序服务卫星的观测求解候选位置\cite{taPositioningStudy2026}。观测获取与误差校准由国产化SDR实验平台验证，位置可辨识性及误差影响通过仿真分析。
+
+\section{研究场景与总体方案}
+\label{sec:design-scenario}
+
+实验场景由基站、已知位置参考终端和待定位目标终端组成。基站负责接入与上行接收，并记录其服务终端的定时控制信息；参考终端提供已知位置及配对观测，用于校准公共定时补偿和系统偏差；目标终端的位置在定位计算中视为未知，位置真值仅用于结果评价。基站的观测范围限于其服务或实际可接收的链路，其他网络终端的TA可得性需要另行验证。
+
+用户设备（User Equipment，UE）接收下行信号并发送上行信号，基站接收上行后形成相应的定时控制记录，这些记录作为定位输入。仅在空口接收信号的外部观测设备，还需完成TA字段解码、连续状态恢复和终端关联，才能构造目标终端的定时观测序列。
+
+国产化SDR提供射频收发与采样接口，基站软件完成协议处理、终端管理和日志输出，定位算法则完成观测解释、几何约束构造与位置估计。针对存量LTE手机，实验基站的协议角色是eNodeB（eNB）；若后续采用NR终端与5G接入，则相应角色为gNodeB（gNB），观测字段与时序处理也应按NR规范重新核对。地面基站与手机接入实验可以验证TA获取流程，但只有在加入相应传播时延、频偏与补偿机制后，才具备检验卫星动态条件的能力。
+
+总体处理过程包括观测记录、定时标定、几何建模和候选位置求解。每条观测至少需要关联终端、物理时刻、服务卫星或模拟轨迹、TA字段类型及当前补偿状态。算法先将初始TA与后续调整命令还原到一致的定时基准，再结合参考终端和卫星位置形成距离或距离差约束，最后利用多时刻观测压缩候选区域。结果应同时报告残差、候选区域及多解情况，不能仅输出一个最优坐标而隐藏其他同样符合观测的位置。
+
+\section{TA观测与传播距离模型}
+
+\subsection{TA的物理含义与量化}
+
+LTE中的定时提前量（Timing Advance，TA）用于调整终端上行发送时间，使来自不同终端的上行信号在基站侧满足接收定时要求。终端以下行接收定时为基础安排上行发送，因而理想地面链路中的TA与往返传播时间有关。TA首先是闭环通信控制量，其数值还受到定时基准和系统补偿的影响，不能不加区分地当作自由运行时钟下的单程伪距。
+
+根据LTE物理层过程规范，基本时间单位及初始TA的调整步长分别为\cite{ts36213timing}
+\begin{equation}
+ T_s=\frac{1}{15000\times2048}\ \mathrm{s},\qquad
+ \Delta T_{\mathrm{TA}}=16T_s\approx0.520833\ \mu\mathrm{s}.
+ \label{eq:lte-ta-step}
+\end{equation}
+若字段遵循这一初始TA映射，并将定时变化解释为往返传播时间变化，则对应的单程距离等效档宽为
+\begin{equation}
+ q=\frac{c\Delta T_{\mathrm{TA}}}{2}\approx78.071\ \mathrm{m},
+ \label{eq:ta-range-bin}
+\end{equation}
+其中$c$为真空光速。$q$描述的是映射假设下相邻TA档位的距离差，既不是Starlink TA的实测误差，也不是定位精度。只有进一步假设量化相位均匀分布时，单次量化误差的标准差才可近似取$q/\sqrt{12}$；后续仿真实际按取整生成量化值，不以独立均匀噪声替代整个量化过程。
+
+初始TA与后续TA调整命令也不相同。常规LTE初始TA索引的规定范围为$0$至$1282$；后续6比特命令$a$表示对当前状态的相对修正，其更新关系为
+\begin{equation}
+ N_{\mathrm{TA,new}}=N_{\mathrm{TA,old}}+16(a-31),\qquad 0\leq a\leq63.
+ \label{eq:ta-update}
+\end{equation}
+若仅截取某一条调整命令而不知道原有状态，就不能把该命令按初始TA公式换算为绝对距离。丢失更新、重新接入及服务切换同样可能中断累计状态。
+
+卫星场景还包含较大的公共传播时延。以360\,km轨道的天顶链路为例，理想往返传播时间约为2.40\,ms，而上述初始TA范围对应的最大调整量约为0.668\,ms。这个差异说明，所记录字段可能只反映已经补偿之后的剩余定时量。NR NTN还显式涉及公共TA及终端相关补偿，不能直接套用LTE的$q$与字段解释\cite{ts38300r19}。TA距离模型以LTE初始映射为前提，字段含义需依据所用协议和系统日志确认。
+
+\subsection{斜距与定时补偿}
+
+斜距是卫星与地面终端之间的空间直线距离，不是地表距离，也不是卫星轨道高度。设目标位置为$\bm p$，第$i$次观测对应的卫星位置为$\bm s_i$，两者采用同一坐标系与相匹配的时刻，则
+\begin{equation}
+ \rho_i(\bm p)=\|\bm p-\bm s_i\|.
+ \label{eq:slant-range}
+\end{equation}
+将可用TA状态换算为距离量$z_i$后，可以写成
+\begin{equation}
+ z_i=\rho_i(\bm p)-b_i+d_i+\epsilon_i+e_{q,i},
+ \label{eq:ta-observation}
+\end{equation}
+其中$b_i$表示已从链路中扣除的等效公共补偿，$d_i$表示未消除的设备或定时偏差，$\epsilon_i$为其他测量误差，$e_{q,i}$为量化误差。该式是用于分析可用信息的观测模型，具体系统还需确认各项是否存在、能否读取及是否随时间变化。
+
+若$b_i$已知，则可将其加回观测，得到恢复后的距离量；若剩余偏差在短时间内近似为常数或线性变化，可将其作为附加未知参数联合估计。但若每一时刻均允许存在任意未知补偿$b_i$，那么任意候选位置都能通过调整$b_i$解释同一组$z_i$，仅凭TA序列便无法确定位置。因而，获得TA之后仍需确认补偿模型，而不是默认连续采样就能自动消除全部定时误差。
+
+\subsection{已知参考终端的作用}
+
+设参考终端位置$\bm p_r$已知，目标端与参考端分别获得$z_{T,i}$和$z_{r,i}$。当两端对应相同卫星、相匹配的观测时刻以及可共享的定时补偿时，作差可得
+\begin{equation}
+ \begin{aligned}
+ z_{T,i}-z_{r,i}
+ &=\rho_i(\bm p)-\rho_i(\bm p_r)\\
+ &\quad +(d_{T,i}-d_{r,i})+\Delta\epsilon_i+\Delta e_{q,i}.
+ \end{aligned}
+ \label{eq:paired-ta}
+\end{equation}
+公共补偿在该条件下被消去，但两端不同的硬件延迟、时刻误差和测量误差仍可能保留。只有参考终端坐标而没有相应定时观测，不能直接消除未知的时变补偿；若两端使用不同补偿基准，也不能简单相减。
+
+双端量化还会改变约束宽度。单端按最近档位取整时，量化误差不超过$q/2$；两个量化结果相减后，差分误差的绝对值可达$q$。因此，原始双端TA形成的距离差区间不能仍按单端的$q/2$处理。第三章将分别讨论理想定时参考下的距离恢复仿真和双端量化下的可行域试验，两者具有不同的误差条件。
+
+\section{定位几何与可辨识性}
+
+\subsection{距离约束与镜像位置}
+
+在球形地球近似下，若地面终端位于半径$R$的球面，则单次精确距离观测满足
+\begin{equation}
+ \|\bm p\|=R,\qquad \|\bm p-\bm s_i\|=\rho_i.
+ \label{eq:sphere-intersection}
+\end{equation}
+以卫星为球心的等距球面与地球表面相交，通常得到一条圆形轨迹；加入量化和噪声后，对应具有宽度的地表候选带。这里的约束来自传播距离，并不是天线波束形成的圆锥。多次观测只有在几何方向发生有效变化时，才可能逐步缩小共同可行区域，基本关系见图\ref{fig:design-principle}。
+
+\begin{figure}[htbp]
+ \centering
+ \includegraphics[width=\linewidth]{figures/principle.pdf}
+ \caption{TA定位的距离约束与多时刻几何关系。定时补偿已知或已处理时，不同时刻的距离约束共同限制候选位置。}
+ \label{fig:design-principle}
+\end{figure}
+
+将式\eqref{eq:sphere-intersection}展开，有
+\begin{equation}
+ \bm s_i^{\mathsf T}\bm p=
+ \frac{R^2+\|\bm s_i\|^2-\rho_i^2}{2}.
+ \label{eq:range-plane}
+\end{equation}
+两条独立平面约束与球面相交时仍可能保留两个位置；三次距离也只有在卫星位置构成足够独立的约束、且不存在未处理偏差时，才可能消除多解。不能仅凭观测次数达到三次就断言位置唯一。
+
+对于忽略地球自转的固定轨道平面，设其单位法向量为$\bm n$，则位置$\bm p$关于该平面的镜像为
+\begin{equation}
+ \bm p'=\bm p-2\bm n(\bm n^{\mathsf T}\bm p).
+ \label{eq:mirror-position}
+\end{equation}
+由于各时刻卫星均位于该平面，两位置到卫星的距离完全相同。继续沿同一轨道增加距离观测，不能解除这种严格对称；两条距离曲线的时间导数也相同，因此增加由同一几何产生的多普勒量并不必然解除镜像。考虑地球自转后，对称性通常不再严格成立，但短弧段内的差异仍可能被量化与偏差掩盖。需要借助更有区分度的轨迹、可靠空间先验或额外独立观测进行判别。
+
+\subsection{几何灵敏度与未知偏差}
+
+距离档宽与水平定位尺度之间还存在几何放大关系。在局部平面近似下，沿卫星地面投影方向移动，若卫星仰角为$E$，则有
+\begin{equation}
+ \left|\frac{\partial\rho}{\partial r}\right|\approx|\cos E|,
+ \qquad \Delta r\approx\frac{q}{|\cos E|}.
+ \label{eq:horizontal-bin}
+\end{equation}
+例如$E$为$30^\circ$、$60^\circ$、$75^\circ$和$85^\circ$时，一个距离档位对应的局部地面径向尺度约为90\,m、156\,m、302\,m和896\,m。接近天顶时，一阶水平灵敏度变小，此近似也逐渐失效。采用平面天顶近似$\rho-H\approx r^2/(2H)$，360\,km高度下从天顶点到一个档宽的径向尺度约为7.50\,km。由此可见，较小的距离量化步长不意味着任意位置都具有同量级的水平分辨能力。
+
+未知偏差会进一步消耗观测中的有效信息。令$\bm x$表示两个水平位置参数，$\bm G$为距离对$\bm x$的雅可比矩阵，$\bm B$为偏差参数对应的设计矩阵。常数偏差对应一列全1向量，线性漂移还增加时间列。在等方差独立误差和局部线性近似下，消去偏差后的位置信息由
+\begin{equation}
+ \begin{aligned}
+ \bm P_\perp&=\bm I-\bm B(\bm B^{\mathsf T}\bm B)^{-1}\bm B^{\mathsf T},\\
+ \bm C_x&\approx\sigma_\rho^2
+ (\bm G^{\mathsf T}\bm P_\perp\bm G)^{-1}
+ \end{aligned}
+ \label{eq:projected-information}
+\end{equation}
+描述，其中要求相关矩阵具有相应的秩；没有未知偏差时取$\bm P_\perp=\bm I$。短时间内的位置变化效应可能主要表现为距离曲线的常数项和线性项，而它们恰好会被偏差参数吸收，使位置求解变得不稳定。
+
+图\ref{fig:design-observability}左侧比较了补偿已知、常数偏差未知及常数与漂移同时未知时的局部线性误差尺度，右侧给出仰角与地面档宽的关系。左图属于给定模型下的局部分析，不代表已经完成镜像判别后的全局误差统计；右图也不应作为二维定位误差曲线使用。
+
+\begin{figure}[htbp]
+ \centering
+ \includegraphics[width=\linewidth]{figures/observability.pdf}
+ \caption{定时偏差和观测几何对位置约束的影响。左图的known、bias和drift分别表示补偿已知、未知常数偏差、未知常数及线性漂移；右图为局部地面径向档宽。}
+ \label{fig:design-observability}
+\end{figure}
+
+\section{多时刻与顺序多星定位方法}
+
+\subsection{位置与偏差的联合求解}
+
+在已知地表高度的条件下，可用经纬度或局部平面坐标表示目标位置。球形模型中，设纬度为$\varphi$、经度为$\lambda$、目标高度为$h_u$，则
+\begin{equation}
+ \bm p=(R+h_u)
+ \begin{bmatrix}
+ \cos\varphi\cos\lambda&\cos\varphi\sin\lambda&\sin\varphi
+ \end{bmatrix}^{\mathsf T}.
+ \label{eq:spherical-position}
+\end{equation}
+将已经恢复到一致定时基准的观测组成$\bm y$，剩余偏差参数记为$\bm\beta$，定位可写为加权非线性最小二乘问题
+\begin{equation}
+ (\hat{\bm x},\hat{\bm\beta})=
+ \mathop{\arg\min}_{\bm x,\bm\beta}
+ \big\|\bm W^{1/2}[\bm y-\bm\rho(\bm x)-\bm B\bm\beta]\big\|^2.
+ \label{eq:weighted-ls}
+\end{equation}
+其中$\bm W$由误差模型决定。每次迭代在当前估计附近线性化距离函数，通过加权线性最小二乘求得位置和偏差增量，再更新状态。计算中应检查雅可比矩阵的秩和条件数；当几何退化时，求解器正常停止也不表示位置已经可信。
+
+单一初值容易只得到某个局部解。面向实际平台时，应先在允许搜索区域内进行粗网格检查，保留多个候选，再分别进行局部优化；对于残差接近的不同位置，应继续保留而不是强行合并。第三章的主误差统计使用了已知正确镜像侧的求解边界，因此评价的是该分支内的估计误差，镜像判别另外进行试验。
+
+\subsection{顺序服务卫星与独立偏差}
+
+存量手机不必同时连接多颗卫星，也可以在不同服务时段积累观测。在目标静止的假设下，第$j$颗服务卫星、第$i$次观测可建模为
+\begin{equation}
+ y_{j,i}=\|\bm s_j(t_{j,i})-\bm p\|
+ +\beta_j+\dot\beta_j(t_{j,i}-t_{j,0})+e_{j,i}.
+ \label{eq:sequential-observation}
+\end{equation}
+其中$\beta_j$和$\dot\beta_j$分别表示该服务时段内的常数偏差和线性漂移，已知项应预先扣除。不同卫星可能具有不同定时基准，不能把跨服务时段的原始TA索引直接相减，也不能默认一次校准永久适用于全部卫星。
+
+图\ref{fig:sequential-design}给出顺序观测的时间安排示例。每颗卫星提供60\,s观测，时段之间间隔30\,s，三颗卫星共覆盖240\,s。目标在全部观测时段内保持静止，运动终端则需另外引入运动模型。星数增加是否有效，取决于不同服务时段提供的几何方向以及附加偏差的数量。
+
+\begin{figure}[htbp]
+ \centering
+ \includegraphics[width=\linewidth]{figures/sequential_timeline.pdf}
+ \caption{三颗卫星顺序服务的观测时序示例。各观测窗口互不重叠，图示不要求手机同时建立多星连接。}
+ \label{fig:sequential-design}
+\end{figure}
+
+若第$j$段含$N_j$次观测，且每段引入一个独立常数偏差，则估计两个位置参数至少需要$\sum_j(N_j-1)\geq2$；若每段还估计线性漂移，则至少需要$\sum_j(N_j-2)\geq2$。这些只是未知数数量方面的必要条件，不能替代几何秩检验，也不能保证消除镜像。仅延长两段之间的等待时间，而保持实际观测轨迹和样本不变，不会额外产生定位信息。
+
+\section{地形约束与量化可行域}
+\label{sec:design-terrain}
+
+\subsection{将高程引入候选位置}
+
+球面或椭球面上的固定高度假设在山区可能产生明显失配。数字高程模型（Digital Elevation Model，DEM）提供随地面位置变化的高度，可将候选水平位置映射到三维地表。设$\bm x$为水平位置参数，地面椭球高为$h_D(\bm x)$，天线相对地面的高度为$h_a$，则候选位置及预测斜距为
+\begin{equation}
+ \begin{aligned}
+ \bm p_D(\bm x)&=\operatorname{ECEF}_{\mathrm{WGS84}}
+ [\varphi(\bm x),\lambda(\bm x),h_D(\bm x)+h_a],\\
+ \rho_i^D(\bm x)&=\|\bm p_D(\bm x)-\bm s_i\|.
+ \end{aligned}
+ \label{eq:dem-range}
+\end{equation}
+地形应在每个候选位置的斜距计算中使用，而不是在二维定位结束后仅补写一个海拔值。对于任一水平分量$x$，地形梯度改变距离灵敏度的方式为
+\begin{equation}
+ \frac{\partial\rho_i^D}{\partial x}=
+ \frac{(\bm p_D-\bm s_i)^{\mathsf T}}{\rho_i^D}
+ \left[
+ \left.\frac{\partial\bm p}{\partial x}\right|_h+
+ \frac{\partial\bm p}{\partial h}\frac{\partial h_D}{\partial x}
+ \right].
+ \label{eq:dem-gradient}
+\end{equation}
+因此，空间变化的地形可能使原本接近的距离曲线产生差别，收紧候选区域；其作用取决于实际坡度、卫星方向和误差水平，并不保证对所有场景都有利。
+
+实际DEM使用前需要确认数据类型、空间分辨率和垂直基准。数字地面模型侧重裸地高程，数字表面模型则可能包含建筑物和植被；例如Copernicus DEM属于表面模型，不能默认等同于终端所在裸地\cite{copdem}。网格间距也不等于高程精度。正高$H_o$与WGS-84椭球高$h$之间需要借助大地水准面起伏$N_g$转换，即$h=H_o+N_g$，不能直接混用。第三章的地形验证使用人为定义的椭球高曲面，没有使用项目现场DEM，也没有评价真实数据的高程误差。
+
+\subsection{双端TA的区间约束}
+
+对于仅考虑量化的双端观测，定义$Q_q(v)=q\operatorname{round}(v/q)$。目标与参考端分别量化后，其差值应按式\eqref{eq:paired-ta}解释。在公共补偿可消去且其他误差暂忽略时，候选位置需要满足
+\begin{equation}
+ \left|\rho_i^D(\bm x)-\rho_i(\bm p_r)
+ -(z_{T,i}-z_{r,i})\right|\leq q.
+ \label{eq:paired-interval}
+\end{equation}
+对搜索区域$\mathcal B$中的所有位置逐一检查，可得到共同可行域
+\begin{equation}
+ \mathcal F_D=\{\bm x\in\mathcal B:\text{全部观测均满足式\eqref{eq:paired-interval}}\}.
+ \label{eq:feasible-set}
+\end{equation}
+该方法保留TA的区间属性，不强迫每条观测落在档位中心。评价时可统计可行面积、连通分量数和真值是否被包含；单一连通区域仍可能覆盖较大范围，不能直接称为唯一位置。
+
+若存在额外测量误差，必须相应扩展区间或建立概率模型。例如已知附加距离差误差界为$\delta$时，右侧界限应改为$q+\delta$。没有误差分布和覆盖率校准的可行域，不等同于95\%置信区域。DEM仅用于约束候选位置的高度，模型未包含山体射线遮挡计算，不能用于判断山区链路的视距条件。
+
+\section{误差控制与实验接口}
+
+卫星星历误差、观测时刻误差和高度模型误差都会进入距离约束。若卫星位置误差为$\delta\bm s_i$，由目标指向卫星的单位向量为$\bm u_i$，则一阶距离误差为$\delta\rho_i\approx\bm u_i^{\mathsf T}\delta\bm s_i$。目标与参考端采用同一份受扰星历时，差分残差近似为
+\begin{equation}
+ \delta(\rho_{T,i}-\rho_{r,i})
+ \approx(\bm u_{T,i}-\bm u_{r,i})^{\mathsf T}\delta\bm s_i.
+ \label{eq:orbit-difference}
+\end{equation}
+近邻两端的视线方向相近，可以减弱公共轨道误差，但不能消除非公共误差。参考终端本身的TA噪声和硬件偏差仍需测量，不能把理想参考仿真的结果直接作为实际双端系统性能。
+
+时刻偏差$\delta t$造成的距离变化近似为$\dot\rho\,\delta t$。以7.7\,km/s的卫星速度估算，10\,ms对应约77\,m的卫星位移尺度，但具体距离及水平位置误差还取决于方向投影和定位几何。高度失配的距离投影近似为$|\delta h|\sin E$；在局部径向模型中，若被水平位移吸收，位置偏差尺度约为$|\delta h|\tan E$。这些关系说明，时间标记和高度校准不能由增加观测次数替代。
+
+平台验证包括定时状态恢复、双端校准和动态链路测试。在已知距离的受控链路中，首先检查初始TA、增量更新和日志时间的对应关系，再利用参考终端测量公共补偿及设备偏差。动态链路测试要求平台施加随时间变化的传播时延和频偏，并记录施加值作为评价真值；这些接口和标定关系仍需通过实验验证。真实卫星观测还需要处理传播光行时、坐标系与时标转换。
+
+\section{本章小结}
+
+TA定位以定时状态恢复和补偿校准为基础，将通信控制量转化为距离或距离差约束。多时刻与顺序多星观测通过几何变化压缩候选区域，已知参考终端用于消除满足共享条件的公共误差。镜像位置、未知偏差和地形失配分别影响解的唯一性、稳定性和正确性，需结合观测条件评价，并在结果中保留无法排除的候选位置。
